@@ -1,0 +1,262 @@
+version: '3.8'
+
+services:
+  # Reverse proxy
+  traefik:
+    image: traefik:v3.0
+    container_name: kuya-art-traefik
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "8080:8080" # Traefik dashboard
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./infra/traefik:/etc/traefik
+      - ./infra/certs:/etc/traefik/certs
+    networks:
+      - kuya-art
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.traefik.rule=Host(`traefik.localhost`)"
+      - "traefik.http.routers.traefik.service=api@internal"
+
+  # Database
+  postgres:
+    image: postgres:15-alpine
+    container_name: kuya-art-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-kuya_art}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - kuya-art
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Redis for BullMQ
+  redis:
+    image: redis:7-alpine
+    container_name: kuya-art-redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD:-redis}
+    volumes:
+      - redis_data:/data
+    networks:
+      - kuya-art
+    healthcheck:
+      test: ["CMD", "redis-cli", "--raw", "incr", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  # Search engines
+  meilisearch:
+    image: getmeili/meilisearch:v1.5
+    container_name: kuya-art-meilisearch
+    restart: unless-stopped
+    environment:
+      MEILI_MASTER_KEY: ${MEILISEARCH_KEY:-masterKey}
+      MEILI_ENV: production
+    volumes:
+      - meilisearch_data:/meili_data
+    networks:
+      - kuya-art
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:7700/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.meilisearch.rule=Host(`meilisearch.localhost`)"
+      - "traefik.http.routers.meilisearch.entrypoints=web"
+      - "traefik.http.services.meilisearch.loadbalancer.server.port=7700"
+
+  opensearch:
+    image: opensearchproject/opensearch:2.11.0
+    container_name: kuya-art-opensearch
+    restart: unless-stopped
+    environment:
+      - cluster.name=kuya-art-cluster
+      - node.name=kuya-art-node
+      - discovery.type=single-node
+      - bootstrap.memory_lock=true
+      - "OPENSEARCH_JAVA_OPTS=-Xms512m -Xmx512m"
+      - "DISABLE_INSTALL_DEMO_CONFIG=true"
+      - "DISABLE_SECURITY_PLUGIN=true"
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+      nofile:
+        soft: 65536
+        hard: 65536
+    volumes:
+      - opensearch_data:/usr/share/opensearch/data
+    networks:
+      - kuya-art
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9200/_cluster/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.opensearch.rule=Host(`opensearch.localhost`)"
+      - "traefik.http.routers.opensearch.entrypoints=web"
+      - "traefik.http.services.opensearch.loadbalancer.server.port=9200"
+
+  # Object storage
+  minio:
+    image: minio/minio:latest
+    container_name: kuya-art-minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+    volumes:
+      - minio_data:/data
+    networks:
+      - kuya-art
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.minio-api.rule=Host(`minio.localhost`)"
+      - "traefik.http.routers.minio-api.entrypoints=web"
+      - "traefik.http.services.minio-api.loadbalancer.server.port=9000"
+      - "traefik.http.routers.minio-console.rule=Host(`minio-console.localhost`)"
+      - "traefik.http.routers.minio-console.entrypoints=web"
+      - "traefik.http.services.minio-console.loadbalancer.server.port=9001"
+
+  # Y.js server for collaborative editing
+  yjs:
+    image: yjs/y-websocket-server:latest
+    container_name: kuya-art-yjs
+    restart: unless-stopped
+    networks:
+      - kuya-art
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.yjs.rule=Host(`yjs.localhost`)"
+      - "traefik.http.routers.yjs.entrypoints=web"
+      - "traefik.http.services.yjs.loadbalancer.server.port=1234"
+
+  # Apache Tika for document processing
+  tika:
+    image: apache/tika:latest-full
+    container_name: kuya-art-tika
+    restart: unless-stopped
+    networks:
+      - kuya-art
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.tika.rule=Host(`tika.localhost`)"
+      - "traefik.http.routers.tika.entrypoints=web"
+      - "traefik.http.services.tika.loadbalancer.server.port=9998"
+
+  # Tesseract OCR server
+  tesseract:
+    image: tesseractshadow/tesseract4re:latest
+    container_name: kuya-art-tesseract
+    restart: unless-stopped
+    networks:
+      - kuya-art
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.tesseract.rule=Host(`tesseract.localhost`)"
+      - "traefik.http.routers.tesseract.entrypoints=web"
+      - "traefik.http.services.tesseract.loadbalancer.server.port=8080"
+
+  # Web application
+  app:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+    container_name: kuya-art-app
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-kuya_art}
+      REDIS_URL: redis://:${REDIS_PASSWORD:-redis}@redis:6379
+      NEXTAUTH_URL: ${NEXTAUTH_URL:-http://localhost}
+      NEXTAUTH_SECRET: ${NEXTAUTH_SECRET}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET}
+      MINIO_ENDPOINT: minio
+      MINIO_PORT: 9000
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      MINIO_BUCKET: ${MINIO_BUCKET:-kuya-art}
+      MEILISEARCH_URL: http://meilisearch:7700
+      MEILISEARCH_KEY: ${MEILISEARCH_MASTER_KEY:-masterKey}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - kuya-art
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.app.rule=Host(`${DOMAIN:-localhost}`)"
+      - "traefik.http.routers.app.entrypoints=web"
+      - "traefik.http.routers.app.tls=true"
+      - "traefik.http.routers.app.tls.certresolver=letsencrypt"
+      - "traefik.http.services.app.loadbalancer.server.port=3000"
+      - "traefik.docker.network=kuya-art"
+
+  # Background worker
+  worker:
+    build:
+      context: .
+      dockerfile: apps/worker/Dockerfile
+    container_name: kuya-art-worker
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-kuya_art}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-redis}
+      MINIO_ENDPOINT: minio
+      MINIO_PORT: 9000
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      MINIO_BUCKET: ${MINIO_BUCKET:-kuya-art}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - uploads:/app/uploads
+      - thumbnails:/app/thumbnails
+      - optimized:/app/optimized
+    networks:
+      - kuya-art
+
+volumes:
+  postgres_data:
+  redis_data:
+  meilisearch_data:
+  opensearch_data:
+  minio_data:
+  uploads:
+  thumbnails:
+  optimized:
+
+networks:
+  kuya-art:
+    driver: bridge

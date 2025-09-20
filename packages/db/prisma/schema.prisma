@@ -1,0 +1,361 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================================
+// AUTH MODELS (NextAuth.js)
+// ============================================================================
+
+model User {
+  id            String    @id @default(cuid())
+  email         String    @unique
+  name          String?
+  image         String?
+  password      String?   // For email/password authentication
+  emailVerified DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  // Relations
+  accounts     Account[]
+  sessions     Session[]
+  
+  // Object ownership
+  ownedObjects Object[] @relation("ObjectOwner")
+  
+  // Comments and suggestions
+  comments     Comment[]
+  suggestions  Suggestion[]
+  versions     Version[]
+  reviewedSuggestions Suggestion[] @relation("SuggestionReviewer")
+  
+  // RBAC
+  memberships  Membership[]
+
+  @@map("users")
+}
+
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String? @db.Text
+  access_token      String? @db.Text
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String? @db.Text
+  session_state     String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+  @@map("accounts")
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  expires      DateTime
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("sessions")
+}
+
+model VerificationToken {
+  identifier String
+  token      String   @unique
+  expires    DateTime
+
+  @@unique([identifier, token])
+  @@map("verification_tokens")
+}
+
+// ============================================================================
+// CORE OBJECT MODEL
+// ============================================================================
+
+model Object {
+  id           String   @id @default(cuid())
+  type         String   // artwork, collection, project, etc.
+  slug         String   @unique
+  title        String
+  summary      String?
+  customFields Json?    // JSONB for flexible metadata
+  visibility   Visibility @default(PRIVATE)
+  ownerId      String
+  lastIndexedAt DateTime?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  // ACL fields for object-level permissions
+  allowedUserIds  String[] // Array of user IDs with access
+  allowedGroupIds String[] // Array of group IDs with access
+
+  // Indexed fields for common filters (extracted from customFields)
+  year         Int?
+  location     String?
+  medium       String?
+  style        String?
+
+  // Relations
+  owner           User           @relation("ObjectOwner", fields: [ownerId], references: [id], onDelete: Cascade)
+  mediaAssets     MediaAsset[]
+  comments        Comment[]
+  suggestions     Suggestion[]
+  versions        Version[]
+  objectTags      ObjectTag[]
+  
+  // Relations where this object is the source
+  outgoingRelations Relation[] @relation("RelationFrom")
+  // Relations where this object is the target
+  incomingRelations Relation[] @relation("RelationTo")
+
+  @@index([type])
+  @@index([visibility])
+  @@index([ownerId])
+  @@index([year])
+  @@index([location])
+  @@index([medium])
+  @@index([style])
+  @@index([lastIndexedAt])
+  @@index([createdAt])
+  @@index([updatedAt])
+  @@map("objects")
+}
+
+// ============================================================================
+// RELATION MODEL
+// ============================================================================
+
+model Relation {
+  id         String   @id @default(cuid())
+  fromId     String
+  toId       String
+  type       String   // "part_of", "inspired_by", "related_to", etc.
+  properties Json?    // JSONB for relation-specific metadata
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  // Relations
+  fromObject Object @relation("RelationFrom", fields: [fromId], references: [id], onDelete: Cascade)
+  toObject   Object @relation("RelationTo", fields: [toId], references: [id], onDelete: Cascade)
+  comments   Comment[]
+
+  @@index([fromId])
+  @@index([toId])
+  @@index([type])
+  @@index([fromId, toId, type])
+  @@map("relations")
+}
+
+// ============================================================================
+// MEDIA ASSET MODEL
+// ============================================================================
+
+model MediaAsset {
+  id              String   @id @default(cuid())
+  objectId        String?
+  kind            MediaKind
+  storageKey      String   // S3 key or similar
+  metadata        Json?    // JSONB for file metadata
+  thumbUrls       Json?    // JSONB for thumbnail URLs at different sizes
+  extractedText   String?  @db.Text
+  ocrText         String?  @db.Text
+  transcriptText  String?  @db.Text
+  language        String?
+  lastExtractedAt DateTime?
+  lastIndexedAt   DateTime?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  // Relations
+  object Object? @relation(fields: [objectId], references: [id], onDelete: Cascade)
+
+  @@index([objectId])
+  @@index([kind])
+  @@index([language])
+  @@index([lastExtractedAt])
+  @@index([lastIndexedAt])
+  @@map("media_assets")
+}
+
+// ============================================================================
+// COMMENT MODEL
+// ============================================================================
+
+model Comment {
+  id         String   @id @default(cuid())
+  objectId   String?
+  relationId String?
+  anchor     String?  // Specific location within object (e.g., "00:01:30" for video)
+  authorId   String
+  body       String   @db.Text
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  // Relations
+  object   Object?   @relation(fields: [objectId], references: [id], onDelete: Cascade)
+  relation Relation? @relation(fields: [relationId], references: [id], onDelete: Cascade)
+  author   User      @relation(fields: [authorId], references: [id], onDelete: Cascade)
+
+  @@index([objectId])
+  @@index([relationId])
+  @@index([authorId])
+  @@index([createdAt])
+  @@map("comments")
+}
+
+// ============================================================================
+// SUGGESTION MODEL
+// ============================================================================
+
+model Suggestion {
+  id          String            @id @default(cuid())
+  objectId    String
+  authorId    String
+  patch       Json              // JSON patch for the change
+  status      SuggestionStatus  @default(PENDING)
+  reviewerId  String?
+  createdAt   DateTime          @default(now())
+  updatedAt   DateTime          @updatedAt
+
+  // Relations
+  object   Object @relation(fields: [objectId], references: [id], onDelete: Cascade)
+  author   User   @relation(fields: [authorId], references: [id], onDelete: Cascade)
+  reviewer User?  @relation("SuggestionReviewer", fields: [reviewerId], references: [id])
+
+  @@index([objectId])
+  @@index([authorId])
+  @@index([status])
+  @@index([reviewerId])
+  @@map("suggestions")
+}
+
+// ============================================================================
+// VERSION MODEL
+// ============================================================================
+
+model Version {
+  id        String   @id @default(cuid())
+  objectId  String
+  actorId   String
+  diff      Json     // JSON patch showing what changed
+  snapshot  Json?    // JSONB for full object state at this version
+  message   String?
+  createdAt DateTime @default(now())
+
+  // Relations
+  object Object @relation(fields: [objectId], references: [id], onDelete: Cascade)
+  actor  User   @relation(fields: [actorId], references: [id], onDelete: Cascade)
+
+  @@index([objectId])
+  @@index([actorId])
+  @@index([createdAt])
+  @@map("versions")
+}
+
+// ============================================================================
+// TAG MODELS (M2M)
+// ============================================================================
+
+model Tag {
+  id          String   @id @default(cuid())
+  name        String   @unique
+  description String?
+  color       String?  // Hex color for UI
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  // Relations
+  objectTags ObjectTag[]
+
+  @@map("tags")
+}
+
+model ObjectTag {
+  id       String @id @default(cuid())
+  objectId String
+  tagId    String
+
+  // Relations
+  object Object @relation(fields: [objectId], references: [id], onDelete: Cascade)
+  tag    Tag    @relation(fields: [tagId], references: [id], onDelete: Cascade)
+
+  @@unique([objectId, tagId])
+  @@index([objectId])
+  @@index([tagId])
+  @@map("object_tags")
+}
+
+// ============================================================================
+// RBAC MODELS
+// ============================================================================
+
+model Role {
+  id          String   @id @default(cuid())
+  name        String   @unique
+  description String?
+  permissions Json     // JSONB for role permissions
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  // Relations
+  memberships Membership[]
+
+  @@map("roles")
+}
+
+model Membership {
+  id        String   @id @default(cuid())
+  userId    String
+  roleId    String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role Role @relation(fields: [roleId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, roleId])
+  @@index([userId])
+  @@index([roleId])
+  @@map("memberships")
+}
+
+// ============================================================================
+// ENUMS
+// ============================================================================
+
+enum Visibility {
+  PRIVATE
+  UNLISTED
+  PUBLIC
+}
+
+enum MediaKind {
+  IMAGE
+  VIDEO
+  AUDIO
+  DOCUMENT
+  ARCHIVE
+  OTHER
+}
+
+enum SuggestionStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  MERGED
+}
